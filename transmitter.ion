@@ -1,0 +1,97 @@
+// TRANSMITTER (sensor board)
+// RCWL-1655: VCC->3V3, GND->GND, Trig->GPIO5, Echo->GPIO18
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+
+const char *WIFI_NAME = "Optilink";   // only used to find the channel
+
+const int TRIG_PIN = 5;
+const int ECHO_PIN = 18;
+
+// PUT YOUR RECEIVER MAC HERE
+uint8_t receiverMac[] ={0x84, 0x0D, 0x8E, 0x11, 0x04, 0xD0};
+
+typedef struct {
+  float distance;
+} Message;
+
+unsigned long lastScan = 0;
+
+void matchChannel() {
+  int n = WiFi.scanNetworks();
+  bool found = false;
+  for (int i = 0; i < n && !found; i++) {
+    if (WiFi.SSID(i) == WIFI_NAME) {
+      int ch = WiFi.channel(i);
+      esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+      Serial.printf("Using channel %d\n", ch);
+      found = true;
+    }
+  }
+  if (!found) Serial.println("Optilink not found");
+  WiFi.scanDelete();
+  lastScan = millis();
+}
+
+float readOnce() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(5);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(20);
+  digitalWrite(TRIG_PIN, LOW);
+  return pulseIn(ECHO_PIN, HIGH, 40000) * 0.0343 / 2.0;
+}
+
+// middle value of several readings; -1 if too few are valid
+float readDistance() {
+  float v[7];
+  int n = 0;
+  for (int i = 0; i < 7; i++) {
+    float d = readOnce();
+    if (d >= 20 && d <= 400) {
+      int j = n++;
+      while (j > 0 && v[j - 1] > d) {
+        v[j] = v[j - 1];
+        j--;
+      }
+      v[j] = d;
+    }
+    delay(60);
+  }
+  return (n >= 4) ? v[n / 2] : -1;
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  WiFi.mode(WIFI_STA);
+  matchChannel();
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP-NOW init failed");
+    return;
+  }
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, receiverMac, 6);
+  peer.channel = 0;
+  peer.encrypt = false;
+  if (esp_now_add_peer(&peer) != ESP_OK) Serial.println("Add peer failed");
+}
+
+void loop() {
+  if (millis() - lastScan > 60000) matchChannel();   // router may change channel
+
+  Message msg;
+  msg.distance = readDistance();
+
+  if (msg.distance < 0) {
+    Serial.println("Bad reading");
+  } else {
+    esp_err_t result = esp_now_send(receiverMac, (uint8_t *)&msg, sizeof(msg));
+    Serial.printf("Distance: %.2f ft, send: %s\n",
+                  msg.distance / 30.48, esp_err_to_name(result));
+  }
+  delay(200);
+}
